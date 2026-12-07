@@ -455,13 +455,18 @@ impl Heuristic {
         pawn_key: u64,
         ss: usize,
     ) {
-        debug_assert!(!pos.is_quiet(tt_move));
+        if pos.is_quiet(tt_move) {
+            // let bonus = (i32::min(32 * depth as i32, 512)) as i16;
+            // self.add_cont_history(pos, tt_move, stack, ss, bonus);
+        } else {
+            let bonus = (i32::min(32 * depth as i32, 512)) as i16;
+            self.get_capture_history_mut(pos, tt_move).add(bonus);
+            // if ply < LOW_PLY as i8 {
+            //     self.get_low_ply_capture_history_mut(pos, tt_move, ply)
+            //         .add(bonus);
+            // }
+        }
 
-        let bonus = (i32::min(32 * depth as i32, 512)) as i16;
-        self.get_capture_history_mut(pos, tt_move).add(bonus);
-        // if ply < LOW_PLY as i8 {
-        //     self.get_low_ply_mut(pos, tt_move, ply).add(bonus);
-        // }
         // self.get_main_history_mut(pos, tt_move).add(bonus);
         // self.add_cont_history(pos, tt_move, stack, ss, bonus);
         // self.get_pawn_mut(pos, tt_move, pawn_key).add(bonus);

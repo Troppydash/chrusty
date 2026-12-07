@@ -17,8 +17,9 @@ use std::ptr;
 pub const HL: usize = 1024;
 pub const L1: usize = 32;
 pub const L2: usize = 32;
+pub const L3: usize = 32;
 pub const L1_OUT: usize = L1 * 2;
-pub const L2_OUT: usize = L2 * 2 + L1_OUT;
+pub const L4_IN: usize = L3 + L2 + L1_OUT;
 pub const OUTPUTS: usize = bucket::BUCKET_COUNT;
 pub const QA: i32 = 255;
 pub const QB: i32 = 128;
@@ -249,6 +250,10 @@ impl SimdOps {
     }
 
     pub fn silu(x: __m512) -> __m512 {
+        unsafe { _mm512_mul_ps(x, Self::sigmoid(x)) }
+    }
+
+    pub fn sigmoid(x: __m512) -> __m512 {
         unsafe {
             let one = _mm512_set1_ps(1.0);
 
@@ -275,9 +280,7 @@ impl SimdOps {
             let exp_neg_x = _mm512_scalef_ps(p, dn);
 
             let d = _mm512_add_ps(one, exp_neg_x);
-            let rcp = _mm512_rcp14_ps(d);
-
-            return _mm512_mul_ps(x, rcp);
+            _mm512_rcp14_ps(d)
         }
     }
 }
@@ -345,13 +348,21 @@ pub struct RawNetwork {
     l1_weights: [[[i8; HL]; L1]; OUTPUTS],
     l1_bias: [[f32; L1]; OUTPUTS],
 
-    // transposed
-    l2_weights: [[[f32; L1_OUT]; L2]; OUTPUTS],
-    l2_bias: [[f32; L2]; OUTPUTS],
+    // transposed, SwiGLU gate/value
+    l2g_weights: [[[f32; L1_OUT]; L2]; OUTPUTS],
+    l2g_bias: [[f32; L2]; OUTPUTS],
+    l2v_weights: [[[f32; L1_OUT]; L2]; OUTPUTS],
+    l2v_bias: [[f32; L2]; OUTPUTS],
 
-    // transposed
-    output_weights: [[f32; L2_OUT]; OUTPUTS],
-    output_bias: [f32; OUTPUTS],
+    // transposed, SwiGLU gate/value
+    l3g_weights: [[[f32; L2]; L3]; OUTPUTS],
+    l3g_bias: [[f32; L3]; OUTPUTS],
+    l3v_weights: [[[f32; L2]; L3]; OUTPUTS],
+    l3v_bias: [[f32; L3]; OUTPUTS],
+
+    // transposed, [value, gate]
+    l4_weights: [[[f32; L4_IN]; 2]; OUTPUTS],
+    l4_bias: [[f32; 2]; OUTPUTS],
 }
 
 impl RawNetwork {
@@ -440,12 +451,26 @@ pub struct Network {
     pub l1_weights: [[Aligned<i8, { 4 * L1 }>; HL / 4]; OUTPUTS],
     pub l1_bias: [Aligned<f32, L1>; OUTPUTS],
 
-    // [l2_weights] has inner component flipped
-    pub l2_weights: [[Aligned<f32, L2>; L1_OUT]; OUTPUTS],
-    pub l2_bias: [Aligned<f32, L2>; OUTPUTS],
+    // [input][gate L2 ++ value L2]
+    pub l2_weights: [[Aligned<f32, { 2 * L2 }>; L1_OUT]; OUTPUTS],
+    pub l2_bias: [Aligned<f32, { 2 * L2 }>; OUTPUTS],
 
-    pub output_weights: [Aligned<f32, L2_OUT>; OUTPUTS],
-    pub output_bias: [f32; OUTPUTS],
+    // [input][gate L3 ++ value L3]
+    pub l3_weights: [[Aligned<f32, { 2 * L3 }>; L2]; OUTPUTS],
+    pub l3_bias: [Aligned<f32, { 2 * L3 }>; OUTPUTS],
+
+    // [value, gate]
+    pub l4_weights: [[Aligned<f32, L4_IN>; 2]; OUTPUTS],
+    pub l4_bias: [[f32; 2]; OUTPUTS],
+
+    // bf16 copies of l2/l3 for vdpbf16ps: [input pair][output][pair member]
+    pub l2_bf16: [[Aligned<u16, { 4 * L2 }>; L1_OUT / 2]; OUTPUTS],
+    pub l3_bf16: [[Aligned<u16, { 4 * L3 }>; L2 / 2]; OUTPUTS],
+}
+
+fn to_bf16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
 }
 
 impl Network {
@@ -510,29 +535,67 @@ impl Network {
             }
         }
 
-        // also transpose weights
+        // transpose and interleave gate/value
         for i in 0..OUTPUTS {
             for j in 0..L2 {
                 for k in 0..L1_OUT {
-                    net.l2_weights[i][k][j] = raw.l2_weights[i][j][k];
+                    net.l2_weights[i][k][j] = raw.l2g_weights[i][j][k];
+                    net.l2_weights[i][k][L2 + j] = raw.l2v_weights[i][j][k];
+                }
+
+                net.l2_bias[i][j] = raw.l2g_bias[i][j];
+                net.l2_bias[i][L2 + j] = raw.l2v_bias[i][j];
+            }
+        }
+
+        for i in 0..OUTPUTS {
+            for j in 0..L3 {
+                for k in 0..L2 {
+                    net.l3_weights[i][k][j] = raw.l3g_weights[i][j][k];
+                    net.l3_weights[i][k][L3 + j] = raw.l3v_weights[i][j][k];
+                }
+
+                net.l3_bias[i][j] = raw.l3g_bias[i][j];
+                net.l3_bias[i][L3 + j] = raw.l3v_bias[i][j];
+            }
+        }
+
+        for a in 0..OUTPUTS {
+            for b in 0..2 {
+                for c in 0..L4_IN {
+                    net.l4_weights[a][b][c] = raw.l4_weights[a][b][c];
+                }
+                
+                net.l4_bias[a][b] = raw.l4_bias[a][b];
+            }
+        }
+
+        for a in 0..OUTPUTS {
+            for p in 0..L1_OUT / 2 {
+                for o in 0..2 * L2 {
+                    for t in 0..2 {
+                        net.l2_bf16[a][p][2 * o + t] = to_bf16(net.l2_weights[a][2 * p + t][o]);
+                    }
+                }
+            }
+            for p in 0..L2 / 2 {
+                for o in 0..2 * L3 {
+                    for t in 0..2 {
+                        net.l3_bf16[a][p][2 * o + t] = to_bf16(net.l3_weights[a][2 * p + t][o]);
+                    }
                 }
             }
         }
 
+        // l3 output carries an l2_act residual, and l2_act also feeds l4 directly:
+        // w3·(s + a) + w2·a = w3·s + (w3 + w2)·a, so fold w3 into the l2_act weights.
+        const { assert!(L2 == L3) };
         for a in 0..OUTPUTS {
-            for b in 0..L2 {
-                net.l2_bias[a][b] = raw.l2_bias[a][b];
+            for b in 0..2 {
+                for c in 0..L3 {
+                    net.l4_weights[a][b][L3 + c] += net.l4_weights[a][b][c];
+                }
             }
-        }
-
-        for a in 0..OUTPUTS {
-            for b in 0..L2_OUT {
-                net.output_weights[a][b] = raw.output_weights[a][b];
-            }
-        }
-
-        for a in 0..OUTPUTS {
-            net.output_bias[a] = raw.output_bias[a];
         }
 
         net

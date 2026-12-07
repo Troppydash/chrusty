@@ -209,16 +209,11 @@ impl Engine {
             -c
         };
 
-        let (mut score, _tempo) = self.nnue.evaluate2(pos);
+        let mut score = self.nnue.evaluate(pos);
         score += contempt;
-        score -= (score - self.contempt(pos) as i32) * pos.halfmove_clock() as i32 / 300;
+        score -= score * pos.halfmove_clock() as i32 / 300;
 
         return (score.clamp(-VALUE_EVAL as i32, VALUE_EVAL as i32) as i16, 0);
-    }
-
-    #[inline(always)]
-    fn contempt(&self, _pos: &Board) -> i16 {
-        return 0;
     }
 
     #[inline]
@@ -266,7 +261,7 @@ impl Engine {
         }
 
         if pos.has_insufficient_material() {
-            return self.contempt(pos);
+            return VALUE_DRAW;
         }
 
         if pos.halfmove_clock() >= 100 {
@@ -274,11 +269,11 @@ impl Engine {
                 return lose_in(ply);
             }
 
-            return self.contempt(pos);
+            return VALUE_DRAW;
         }
 
         if is_rep(pos, ply as usize, &self.key_stack) {
-            return self.contempt(pos);
+            return VALUE_DRAW;
         }
 
         // mate score pruning
@@ -288,8 +283,8 @@ impl Engine {
             return alpha;
         }
 
-        if alpha < self.contempt(pos) && cuckoo::is_upcoming_rep(pos, &self.key_stack, ply) {
-            alpha = self.contempt(pos);
+        if alpha < VALUE_DRAW && cuckoo::is_upcoming_rep(pos, &self.key_stack, ply) {
+            alpha = VALUE_DRAW;
             if alpha >= beta {
                 return alpha;
             }
@@ -439,7 +434,7 @@ impl Engine {
         if in_check && move_count == 0 {
             return lose_in(ply);
         } else if !in_check && move_count == 0 && !pos.any_moves() {
-            return self.contempt(pos);
+            return VALUE_DRAW;
         } else {
             if !is_decisive(best_score) && !is_decisive(beta) && best_score > beta {
                 best_score = lerp(best_score, beta, 0.5);
@@ -524,7 +519,7 @@ impl Engine {
         //- simple draw checks
         if !is_root {
             if pos.has_insufficient_material() {
-                return self.contempt(pos);
+                return VALUE_DRAW;
             }
 
             if pos.halfmove_clock() >= 100 {
@@ -532,11 +527,11 @@ impl Engine {
                     return lose_in(ply);
                 }
 
-                return self.contempt(pos);
+                return VALUE_DRAW;
             }
 
             if is_rep(pos, ply as usize, &self.key_stack) {
-                return self.contempt(pos);
+                return VALUE_DRAW;
             }
 
             //- mate score pruning
@@ -547,8 +542,8 @@ impl Engine {
             }
 
             //- cuckoo
-            if alpha < self.contempt(pos) && cuckoo::is_upcoming_rep(pos, &self.key_stack, ply) {
-                alpha = self.contempt(pos);
+            if alpha < VALUE_DRAW && cuckoo::is_upcoming_rep(pos, &self.key_stack, ply) {
+                alpha = VALUE_DRAW;
                 if alpha >= beta {
                     return alpha;
                 }
@@ -600,7 +595,7 @@ impl Engine {
             && tt_data.depth >= depth + (tt_data.score >= beta) as i8
         {
             if pos.halfmove_clock() < 90 {
-                if !tt_data.pv.is_null() && !pos.is_quiet(tt_data.pv) && tt_data.score >= beta {
+                if !tt_data.pv.is_null() && tt_data.score >= beta {
                     self.heuristic.update_tt_history(
                         pos,
                         tt_data.pv,
@@ -611,6 +606,7 @@ impl Engine {
                         ss,
                     );
                 }
+
                 return tt_data.score;
             }
         }
@@ -797,7 +793,7 @@ impl Engine {
                 && !is_loss(beta)
                 && !is_win(tt_static)
                 && !has_excluded
-                && depth <= 16
+                // && depth <= 16
                 && tt_static as i32 >= beta as i32 + margin.max(1)
             {
                 return lerp(tt_static, beta, 0.7);
@@ -1364,7 +1360,7 @@ impl Engine {
             } else if in_check {
                 return lose_in(ply);
             } else {
-                return self.contempt(pos);
+                return VALUE_DRAW;
             }
         } else if best_score >= beta {
             let history_depth =

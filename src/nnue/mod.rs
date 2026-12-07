@@ -1,12 +1,13 @@
 use std::arch::x86_64::*;
+use std::mem;
 
 use cozy_chess::{Board, Move};
 
 use crate::nnue::{
     halfka::HalfKA,
     network::{
-        Aligned, Aligned16, FT_SHIFT, HL, L1, L1_OUT, L2, L2_OUT, Network, Permute, QA, QB, QPST,
-        RawNetwork, SCALE, SimdOps,
+        Aligned, Aligned16, FT_SHIFT, HL, L1, L1_OUT, L2, L3, L4_IN, Network, Permute, QA, QB,
+        QPST, RawNetwork, SCALE, SimdOps,
     },
     pst::Pst,
     threats::Threats,
@@ -139,15 +140,10 @@ impl NNUE {
 
     pub fn evaluate(&mut self, board: &Board) -> i32 {
         self.catchup(board);
-        self.evaluate_value(board).0
-    }
-
-    pub fn evaluate2(&mut self, board: &Board) -> (i32, i32) {
-        self.catchup(board);
         self.evaluate_value(board)
     }
 
-    fn evaluate_value(&mut self, board: &Board) -> (i32, i32) {
+    fn evaluate_value(&mut self, board: &Board) -> i32 {
         let bucket = Network::get_output_bucket(board);
         let stm = board.side_to_move() as usize;
 
@@ -228,9 +224,9 @@ impl NNUE {
             let mut t = 0;
             while t + 4 <= *idx_n {
                 for lane in 0..4 {
-                    let c = idx[t + lane] as usize;
+                    let c = *idx.get_unchecked(t + lane) as usize;
                     let f = _mm512_set1_epi32(*(ft.as_ptr() as *const i32).add(c));
-                    let weights = l1_weights[c].as_ptr();
+                    let weights = l1_weights.get_unchecked(c).as_ptr();
                     for (i, q) in (0..L1).step_by(STEP).enumerate() {
                         partial[lane][i] = _mm512_dpbusd_epi32(
                             partial[lane][i],
@@ -242,9 +238,9 @@ impl NNUE {
                 t += 4;
             }
             for t in t..*idx_n {
-                let c = idx[t] as usize;
+                let c = *idx.get_unchecked(t) as usize;
                 let f = _mm512_set1_epi32(*(ft.as_ptr() as *const i32).add(c));
-                let weights = l1_weights[c].as_ptr();
+                let weights = l1_weights.get_unchecked(c).as_ptr();
                 for (i, q) in (0..L1).step_by(STEP).enumerate() {
                     partial[0][i] = _mm512_dpbusd_epi32(
                         partial[0][i],
@@ -261,8 +257,9 @@ impl NNUE {
                 );
             }
 
-            // [SiLU(l1), l1]
-            let mut l1 = Aligned::<f32, L1_OUT>::zeroed();
+            // l4 input: [l3_act, l2_act, SiLU(l1), l1]; l1 is written in place
+            let mut l4_in = Aligned::<f32, L4_IN>::zeroed();
+            let l1 = l4_in.as_mut_ptr().add(L3 + L2);
             let l1_bias = self.network.l1_bias[bucket].as_ptr();
             for (i, q) in (0..L1).step_by(STEP).enumerate() {
                 let s = _mm512_fmadd_ps(
@@ -271,50 +268,104 @@ impl NNUE {
                     _mm512_load_ps(l1_bias.add(q)),
                 );
 
-                _mm512_store_ps(l1.as_mut_ptr().add(q), SimdOps::silu(s));
-                _mm512_store_ps(l1.as_mut_ptr().add(L1 + q), s);
+                _mm512_store_ps(l1.add(q), SimdOps::silu(s));
+                _mm512_store_ps(l1.add(L1 + q), s);
             }
 
-            //- l1 -> l2
-            let mut l2_partial = [[_mm512_setzero_ps(); L2 / STEP]; 4];
-            for i in 0..L1_OUT {
-                let activation = _mm512_set1_ps(l1[i]);
-                let weights = self.network.l2_weights[bucket][i].as_ptr();
-                for (j, q) in (0..L2).step_by(STEP).enumerate() {
-                    l2_partial[i % 4][j] = _mm512_fmadd_ps(
-                        activation,
-                        _mm512_load_ps(weights.add(q)),
-                        l2_partial[i % 4][j],
+            //- l1 -> l2, SwiGLU: silu(gate) * value
+            const L2W: usize = 2 * L2 / STEP;
+            let l2_bias = self.network.l2_bias[bucket].as_ptr();
+            let mut l2_partial = [[_mm512_setzero_ps(); L2W]; 2];
+            for j in 0..L2W {
+                l2_partial[0][j] = _mm512_load_ps(l2_bias.add(j * STEP));
+            }
+            let mut act = Aligned::<u16, L1_OUT>::zeroed();
+            for k in (0..L1_OUT).step_by(2 * STEP) {
+                let packed = _mm512_cvtne2ps_pbh(
+                    _mm512_load_ps(l1.add(k + STEP)),
+                    _mm512_load_ps(l1.add(k)),
+                );
+                _mm512_store_si512(act.as_mut_ptr().add(k).cast(), mem::transmute(packed));
+            }
+            let l2_weights = &self.network.l2_bf16[bucket];
+            for p in 0..L1_OUT / 2 {
+                let a: __m512bh = mem::transmute(_mm512_set1_epi32(
+                    *(act.as_ptr() as *const i32).add(p),
+                ));
+                let weights = l2_weights[p].as_ptr();
+                for j in 0..L2W {
+                    l2_partial[p % 2][j] = _mm512_dpbf16_ps(
+                        l2_partial[p % 2][j],
+                        a,
+                        mem::transmute(_mm512_load_si512(weights.add(j * 2 * STEP).cast())),
                     );
                 }
             }
 
-            // [SiLU(l2), l2, SiLU(l1), l1]
-            let mut l2 = Aligned::<f32, L2_OUT>::zeroed();
-            let l2_bias = self.network.l2_bias[bucket].as_ptr();
-            for (i, q) in (0..L2).step_by(STEP).enumerate() {
-                let l2_sum = _mm512_add_ps(
-                    _mm512_add_ps(l2_partial[0][i], l2_partial[1][i]),
-                    _mm512_add_ps(l2_partial[2][i], l2_partial[3][i]),
-                );
-                let s = _mm512_add_ps(l2_sum, _mm512_load_ps(l2_bias.add(q)));
-
-                _mm512_store_ps(l2.as_mut_ptr().add(q), SimdOps::silu(s));
-                _mm512_store_ps(l2.as_mut_ptr().add(L2 + q), s);
-            }
-            l2[L2 * 2..].copy_from_slice(&l1[..]);
-
-            //- l2 -> output
-            let mut out = _mm512_setzero_ps();
-            let out_weights = self.network.output_weights[bucket].as_ptr();
-            for i in (0..L2_OUT).step_by(STEP) {
-                out = _mm512_fmadd_ps(
-                    _mm512_load_ps(l2.as_ptr().add(i)),
-                    _mm512_load_ps(out_weights.add(i)),
-                    out,
+            let l2_act = l4_in.as_mut_ptr().add(L3);
+            for i in 0..L2 / STEP {
+                let gate = _mm512_add_ps(l2_partial[0][i], l2_partial[1][i]);
+                let j = L2 / STEP + i;
+                let value = _mm512_add_ps(l2_partial[0][j], l2_partial[1][j]);
+                _mm512_store_ps(
+                    l2_act.add(i * STEP),
+                    _mm512_mul_ps(SimdOps::silu(gate), value),
                 );
             }
-            let output = _mm512_reduce_add_ps(out) + self.network.output_bias[bucket];
+
+            //- l2 -> l3, SwiGLU; the residual is folded into l4_weights
+            const L3W: usize = 2 * L3 / STEP;
+            let l3_bias = self.network.l3_bias[bucket].as_ptr();
+            let mut l3_partial = [[_mm512_setzero_ps(); L3W]; 2];
+            for j in 0..L3W {
+                l3_partial[0][j] = _mm512_load_ps(l3_bias.add(j * STEP));
+            }
+            let mut act = Aligned::<u16, L2>::zeroed();
+            for k in (0..L2).step_by(2 * STEP) {
+                let packed = _mm512_cvtne2ps_pbh(
+                    _mm512_load_ps(l2_act.add(k + STEP)),
+                    _mm512_load_ps(l2_act.add(k)),
+                );
+                _mm512_store_si512(act.as_mut_ptr().add(k).cast(), mem::transmute(packed));
+            }
+            let l3_weights = &self.network.l3_bf16[bucket];
+            for p in 0..L2 / 2 {
+                let a: __m512bh = mem::transmute(_mm512_set1_epi32(
+                    *(act.as_ptr() as *const i32).add(p),
+                ));
+                let weights = l3_weights[p].as_ptr();
+                for j in 0..L3W {
+                    l3_partial[p % 2][j] = _mm512_dpbf16_ps(
+                        l3_partial[p % 2][j],
+                        a,
+                        mem::transmute(_mm512_load_si512(weights.add(j * 2 * STEP).cast())),
+                    );
+                }
+            }
+
+            for i in 0..L3 / STEP {
+                let gate = _mm512_add_ps(l3_partial[0][i], l3_partial[1][i]);
+                let j = L3 / STEP + i;
+                let value = _mm512_add_ps(l3_partial[0][j], l3_partial[1][j]);
+                _mm512_store_ps(
+                    l4_in.as_mut_ptr().add(i * STEP),
+                    _mm512_mul_ps(SimdOps::silu(gate), value),
+                );
+            }
+
+            //- l3 -> output [value, gate]
+            let l4_weights = &self.network.l4_weights[bucket];
+            let mut out_v = _mm512_setzero_ps();
+            let mut out_g = _mm512_setzero_ps();
+            for i in (0..L4_IN).step_by(STEP) {
+                let x = _mm512_load_ps(l4_in.as_ptr().add(i));
+                out_v = _mm512_fmadd_ps(x, _mm512_load_ps(l4_weights[0].as_ptr().add(i)), out_v);
+                out_g = _mm512_fmadd_ps(x, _mm512_load_ps(l4_weights[1].as_ptr().add(i)), out_g);
+            }
+            let l4_bias = self.network.l4_bias[bucket];
+            let v = _mm512_reduce_add_ps(out_v) + l4_bias[0];
+            let g = _mm512_reduce_add_ps(out_g) + l4_bias[1];
+            let scale = 2.0 * _mm512_cvtss_f32(SimdOps::sigmoid(_mm512_set1_ps(g)));
 
             // pst
             let stm = board.side_to_move() as usize;
@@ -322,12 +373,8 @@ impl NNUE {
                 - self.pst.side[self.head].vals[stm ^ 1][bucket]) as f32
                 / (2 * QPST) as f32;
 
-            let combined = output + pst;
-
-            (
-                (combined * SCALE as f32) as i32,
-                (output * SCALE as f32) as i32,
-            )
+            let combined = (v + pst) * scale;
+            (combined * SCALE as f32) as i32
         }
     }
 
@@ -421,10 +468,10 @@ mod tests {
                     }
                 }
                 let board = &path.last().unwrap().0;
-                let expected = eager.evaluate2(board);
+                let expected = eager.evaluate(board);
                 if step % 7 == 6 {
                     assert_eq!(
-                        deferred.evaluate2(board),
+                        deferred.evaluate(board),
                         expected,
                         "{fen}, step {step}: {board}"
                     );
@@ -432,8 +479,8 @@ mod tests {
             }
             let board = &path.last().unwrap().0;
             assert_eq!(
-                deferred.evaluate2(board),
-                eager.evaluate2(board),
+                deferred.evaluate(board),
+                eager.evaluate(board),
                 "{fen}: {board}"
             );
         }
@@ -627,7 +674,7 @@ mod tests {
             Board::from_fen("6k1/p7/3q1nr1/3p3R/p3r3/8/7P/3Q1R1K w - - 2 52", false).unwrap();
         net.init(&board);
         let eval = net.evaluate(&board);
-        assert_eq!(eval, -1681);
+        assert_eq!(eval, -1705);
     }
 
     #[test]
@@ -641,6 +688,6 @@ mod tests {
         .unwrap();
         net.init(&board);
         let eval = net.evaluate(&board);
-        assert_eq!(eval, 33);
+        assert_eq!(eval, 21);
     }
 }

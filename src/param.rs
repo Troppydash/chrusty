@@ -1,5 +1,3 @@
-use cozy_chess::{Board, Square};
-
 pub const MAX_DEPTH: i8 = 107;
 pub const MAX_DEPTH_USIZE: usize = MAX_DEPTH as usize;
 pub const VALUE_NONE: i16 = 32701;
@@ -44,7 +42,7 @@ pub const MIN_QDEPTH: i8 = -50;
 pub const UNSEARCH_DEPTH: i8 = MIN_QDEPTH - 10;
 pub const UNINIT_DEPTH: i8 = UNSEARCH_DEPTH - 10;
 
-pub const BAD_QUIET_SCORE: i32 = -1;
+pub const BAD_QUIET_SCORE: i32 = -20000;
 
 pub const PROBCUT_DEPTH_MIN: i8 = 5;
 pub const PROBCUT_DEPTH_REDUCTION: i8 = 4;
