@@ -456,7 +456,7 @@ impl Heuristic {
         ss: usize,
     ) {
         if pos.is_quiet(tt_move) {
-            // let bonus = (i32::min(32 * depth as i32, 512)) as i16;
+            // let bonus = (i32::min(16 * depth as i32, 512)) as i16;
             // self.add_cont_history(pos, tt_move, stack, ss, bonus);
         } else {
             let bonus = (i32::min(32 * depth as i32, 512)) as i16;

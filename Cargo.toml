@@ -27,3 +27,6 @@ codegen-units = 1
 inherits = "release"
 # enable debug symbols for perf
 debug = true
+
+[features]
+stats = []

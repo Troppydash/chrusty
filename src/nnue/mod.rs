@@ -289,9 +289,8 @@ impl NNUE {
             }
             let l2_weights = &self.network.l2_bf16[bucket];
             for p in 0..L1_OUT / 2 {
-                let a: __m512bh = mem::transmute(_mm512_set1_epi32(
-                    *(act.as_ptr() as *const i32).add(p),
-                ));
+                let a: __m512bh =
+                    mem::transmute(_mm512_set1_epi32(*(act.as_ptr() as *const i32).add(p)));
                 let weights = l2_weights[p].as_ptr();
                 for j in 0..L2W {
                     l2_partial[p % 2][j] = _mm512_dpbf16_ps(
@@ -330,9 +329,8 @@ impl NNUE {
             }
             let l3_weights = &self.network.l3_bf16[bucket];
             for p in 0..L2 / 2 {
-                let a: __m512bh = mem::transmute(_mm512_set1_epi32(
-                    *(act.as_ptr() as *const i32).add(p),
-                ));
+                let a: __m512bh =
+                    mem::transmute(_mm512_set1_epi32(*(act.as_ptr() as *const i32).add(p)));
                 let weights = l3_weights[p].as_ptr();
                 for j in 0..L3W {
                     l3_partial[p % 2][j] = _mm512_dpbf16_ps(
@@ -365,7 +363,7 @@ impl NNUE {
             let l4_bias = self.network.l4_bias[bucket];
             let v = _mm512_reduce_add_ps(out_v) + l4_bias[0];
             let g = _mm512_reduce_add_ps(out_g) + l4_bias[1];
-            let scale = 2.0 * _mm512_cvtss_f32(SimdOps::sigmoid(_mm512_set1_ps(g)));
+            let scale = 2.0 / (1.0 + (-g).exp());
 
             // pst
             let stm = board.side_to_move() as usize;

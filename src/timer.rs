@@ -67,7 +67,8 @@ impl Timer {
     }
 
     pub fn check(&self) {
-        if self.stopped() {
+        // skip on pondering
+        if self.pondering.load(Ordering::Acquire) || self.stopped() {
             return;
         }
 
@@ -79,6 +80,13 @@ impl Timer {
     pub fn stopped(&self) -> bool {
         let pondering = self.pondering.load(Ordering::Acquire);
         !pondering && self.stopped.load(Ordering::Relaxed)
+    }
+
+    pub fn wait_ponder(&self) {
+        // because we can't send bestmove until ponderhit
+        while self.pondering.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     pub fn force_stop(&self) {

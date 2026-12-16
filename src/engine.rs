@@ -1,3 +1,4 @@
+use crate::stats::{self, Stat};
 use std::{
     os::linux::raw::stat,
     sync::{Arc, RwLock, atomic::Ordering},
@@ -93,6 +94,7 @@ pub struct Engine {
     tb_hits: i64,
     startpos: Board,
     root_depth: i8,
+    root_delta: i32,
     root_moves: Box<[RootMove]>,
     timer: Arc<Timer>,
     table: TablePtr,
@@ -113,6 +115,7 @@ impl Engine {
             tb_hits: 0,
             startpos: Board::startpos(),
             root_depth: 0,
+            root_delta: 1,
             root_moves: vec![].into_boxed_slice(),
             timer,
             table,
@@ -190,7 +193,7 @@ impl Engine {
         self.pawn_key.pop();
     }
 
-    fn evaluate(&mut self, pos: &Board) -> (i16, i32) {
+    fn evaluate(&mut self, pos: &Board) -> i16 {
         let stage = (10 * pos.pieces(Piece::Queen).len()
             + 5 * pos.pieces(Piece::Rook).len()
             + 3 * pos.pieces(Piece::Bishop).len()
@@ -213,7 +216,7 @@ impl Engine {
         score += contempt;
         score -= score * pos.halfmove_clock() as i32 / 300;
 
-        return (score.clamp(-VALUE_EVAL as i32, VALUE_EVAL as i32) as i16, 0);
+        return score.clamp(-VALUE_EVAL as i32, VALUE_EVAL as i32) as i16;
     }
 
     #[inline]
@@ -240,6 +243,7 @@ impl Engine {
         is_pv: bool,
     ) -> i16 {
         self.nodes += 1;
+        stats::inc(Stat::QNodes);
 
         if self.check_limits() {
             return 0;
@@ -256,7 +260,7 @@ impl Engine {
                 return VALUE_DRAW;
             }
 
-            let score = self.evaluate(pos).0;
+            let score = self.evaluate(pos);
             return self.static_correction(pos, score, ss);
         }
 
@@ -309,6 +313,7 @@ impl Engine {
 
         //- tt cutoff
         if !is_pv && tt_data.can_use {
+            stats::inc(Stat::QTtCut);
             return tt_data.score;
         }
 
@@ -324,7 +329,7 @@ impl Engine {
             if tt_data.hit {
                 unadjusted_static = tt_data.static_score;
                 if !is_valid(unadjusted_static) {
-                    unadjusted_static = self.evaluate(pos).0;
+                    unadjusted_static = self.evaluate(pos);
                 }
                 best_score = self.static_correction(pos, unadjusted_static, ss);
 
@@ -335,7 +340,7 @@ impl Engine {
                     best_score = tt_data.score;
                 }
             } else {
-                unadjusted_static = self.evaluate(pos).0;
+                unadjusted_static = self.evaluate(pos);
                 best_score = self.static_correction(pos, unadjusted_static, ss);
 
                 unsafe { &mut *writer }.set(
@@ -353,6 +358,7 @@ impl Engine {
 
             //- standing pat
             if best_score >= beta {
+                stats::inc(Stat::QStandPat);
                 if !is_decisive(best_score) && !is_decisive(beta) {
                     return lerp(best_score, beta, 0.8);
                 }
@@ -363,9 +369,6 @@ impl Engine {
             if best_score > alpha {
                 alpha = best_score;
             }
-
-            futility_base =
-                (best_score as i32 + 300 + (10 * depth) as i32).min(VALUE_EVAL as i32) as i16;
         }
 
         //- negamax
@@ -391,6 +394,7 @@ impl Engine {
             }
 
             move_count += 1;
+            stats::inc(Stat::QMoves);
 
             if !is_loss(best_score) {
                 //- see pruning
@@ -402,6 +406,7 @@ impl Engine {
                         &self.settings,
                     )
                 {
+                    stats::inc(Stat::QSeePrune);
                     continue;
                 }
             }
@@ -459,7 +464,7 @@ impl Engine {
             tt_key,
             best_move,
             ply,
-            depth,
+            depth.max(-5),
             flag,
             best_score,
             unadjusted_static,
@@ -480,6 +485,7 @@ impl Engine {
         is_pv: bool,
         cut_node: bool,
     ) -> i16 {
+        depth = depth.min(MAX_DEPTH);
         self.nodes += 1;
 
         let ply = self.stack[ss].ply;
@@ -502,7 +508,7 @@ impl Engine {
                 return VALUE_DRAW;
             }
 
-            let score = self.evaluate(pos).0;
+            let score = self.evaluate(pos);
             return self.static_correction(pos, score, ss);
         }
 
@@ -511,6 +517,7 @@ impl Engine {
             self.nodes -= 1;
             return self.qsearch(pos, alpha, beta, 0, ss, is_pv);
         }
+        stats::inc(Stat::Nodes);
 
         self.stack[ss + 2].cutoff_count = 0;
         let key = pos.correct_hash();
@@ -519,10 +526,12 @@ impl Engine {
         //- simple draw checks
         if !is_root {
             if pos.has_insufficient_material() {
+                stats::inc(Stat::Draw);
                 return VALUE_DRAW;
             }
 
             if pos.halfmove_clock() >= 100 {
+                stats::inc(Stat::Draw);
                 if pos.in_check() && !pos.any_moves() {
                     return lose_in(ply);
                 }
@@ -531,6 +540,7 @@ impl Engine {
             }
 
             if is_rep(pos, ply as usize, &self.key_stack) {
+                stats::inc(Stat::Draw);
                 return VALUE_DRAW;
             }
 
@@ -538,6 +548,7 @@ impl Engine {
             alpha = alpha.max(lose_in(ply));
             beta = beta.min(win_in(ply + 1));
             if alpha >= beta {
+                stats::inc(Stat::MateDistance);
                 return alpha;
             }
 
@@ -545,6 +556,7 @@ impl Engine {
             if alpha < VALUE_DRAW && cuckoo::is_upcoming_rep(pos, &self.key_stack, ply) {
                 alpha = VALUE_DRAW;
                 if alpha >= beta {
+                    stats::inc(Stat::Cuckoo);
                     return alpha;
                 }
             }
@@ -607,6 +619,7 @@ impl Engine {
                     );
                 }
 
+                stats::inc(Stat::TtCut);
                 return tt_data.score;
             }
         }
@@ -616,7 +629,6 @@ impl Engine {
         let mut tt_static = VALUE_NONE;
         let in_check = pos.in_check();
         let mut complexity = 0;
-        let mut tempo = 0;
         self.stack[ss].conseq_checks = 0;
         if in_check {
             self.stack[ss].conseq_checks = self.stack[ss - 2].conseq_checks + 1;
@@ -641,7 +653,7 @@ impl Engine {
         } else if tt_data.hit {
             unadjusted_static = tt_data.static_score;
             if !is_valid(unadjusted_static) {
-                (unadjusted_static, tempo) = self.evaluate(pos);
+                unadjusted_static = self.evaluate(pos);
             } else if is_pv {
                 self.nnue.catchup(pos);
             }
@@ -662,7 +674,7 @@ impl Engine {
                 }
             }
         } else {
-            (unadjusted_static, tempo) = self.evaluate(pos);
+            unadjusted_static = self.evaluate(pos);
             self.stack[ss].adjusted_static = self.static_correction(pos, unadjusted_static, ss);
             tt_static = self.stack[ss].adjusted_static;
             complexity = (unadjusted_static as i32 - self.stack[ss].adjusted_static as i32).abs();
@@ -715,6 +727,7 @@ impl Engine {
                     tt_age,
                 );
 
+                stats::inc(Stat::TbCut);
                 return score;
             }
 
@@ -772,11 +785,13 @@ impl Engine {
                 && (tt_static as i32)
                     < (alpha as i32 - self.settings.p_razor_margin * depth as i32 * depth as i32)
             {
+                stats::inc(Stat::RazorTry);
                 let score = self.qsearch(pos, alpha, beta, 0, ss, false);
                 if self.timer.stopped() {
                     return 0;
                 }
                 if score <= alpha {
+                    stats::inc(Stat::RazorCut);
                     return score;
                 }
             }
@@ -796,6 +811,7 @@ impl Engine {
                 // && depth <= 16
                 && tt_static as i32 >= beta as i32 + margin.max(1)
             {
+                stats::inc(Stat::RfpCut);
                 return lerp(tt_static, beta, 0.7);
             }
 
@@ -823,6 +839,7 @@ impl Engine {
                         .clamp(0, self.settings.p_nmp_eval_max)
                     + self.settings.p_nmp_improving * improving as i32;
 
+                stats::inc(Stat::NmpTry);
                 let reduced_depth = i32::max(0, depth as i32 - reduction) as i8;
                 self.prefetch(pos, Move::NULL_MOVE);
                 let new_pos = self.make_move(pos, Move::NULL_MOVE, key, ss);
@@ -843,6 +860,7 @@ impl Engine {
 
                 if score >= beta && !is_win(score) {
                     if self.stack[0].nmp_min_ply > 0 || depth <= 16 {
+                        stats::inc(Stat::NmpCut);
                         return score;
                     }
 
@@ -857,6 +875,7 @@ impl Engine {
                     }
 
                     if verified >= beta {
+                        stats::inc(Stat::NmpCut);
                         return verified;
                     }
                 }
@@ -881,6 +900,7 @@ impl Engine {
                     && ((tt_data.score as i32) < probcut_beta)
                     && (tt_data.depth >= depth - 3))
             {
+                stats::inc(Stat::ProbcutTry);
                 let mut tt_move = Move::NULL_MOVE;
                 let margin = (probcut_beta - tt_static as i32).clamp(-10000, 10000)
                     * self.settings.p_probcut_margin
@@ -961,6 +981,7 @@ impl Engine {
                             );
                         }
 
+                        stats::inc(Stat::ProbcutCut);
                         return score;
                     }
                 }
@@ -976,6 +997,7 @@ impl Engine {
             && !is_decisive(tt_data.score)
             && tt_data.score as i32 >= beta as i32 + self.settings.p_tt_probcut_margin
         {
+            stats::inc(Stat::TtProbcutCut);
             return beta;
         }
 
@@ -987,6 +1009,8 @@ impl Engine {
         let old_alpha = alpha;
 
         //- negamax alphabeta search
+        #[allow(unused_mut, unused_variables)]
+        let mut stat_quiets_tried = 0u64;
         let mut movepick = Movepick::new_negamax(
             pos.clone(),
             tt_data.pv,
@@ -1011,6 +1035,13 @@ impl Engine {
 
             let is_quiet = pos.is_quiet(next_move.inner);
             self.stack[ss].move_count += 1;
+            if !is_root {
+                stats::inc(Stat::Moves);
+            }
+            #[cfg(feature = "stats")]
+            if is_quiet {
+                stat_quiets_tried += 1;
+            }
             let old_nodes = self.nodes;
 
             let history = if is_quiet {
@@ -1042,6 +1073,7 @@ impl Engine {
                         + self.settings.p_lowdepth_see_capture_depth * lmr_depth
                 };
                 if !see::see_ge(pos, next_move.inner, (-see_margin).min(0), &self.settings) {
+                    stats::inc(Stat::SeePrune);
                     continue;
                 }
 
@@ -1050,6 +1082,7 @@ impl Engine {
                     && next_move.get_score() < -self.settings.p_history_prune * depth as i32
                     && depth < 5
                 {
+                    stats::inc(Stat::HistoryPrune);
                     continue;
                 }
 
@@ -1063,6 +1096,12 @@ impl Engine {
                             + self.settings.p_lmp_depth * depth as i32 * depth as i32)
                             / 1024
                 {
+                    stats::inc(Stat::LmpPrune);
+                    #[cfg(feature = "stats")]
+                    stats::add(
+                        Stat::LmpSkipped,
+                        stat_remaining_quiets(pos, excluded, stat_quiets_tried),
+                    );
                     movepick.skip_quiets();
                     continue;
                 }
@@ -1079,6 +1118,12 @@ impl Engine {
                         best_score = futility_score as i16;
                     }
 
+                    stats::inc(Stat::FutilityPrune);
+                    #[cfg(feature = "stats")]
+                    stats::add(
+                        Stat::FutilitySkipped,
+                        stat_remaining_quiets(pos, excluded, stat_quiets_tried),
+                    );
                     movepick.skip_quiets();
                     continue;
                 }
@@ -1100,6 +1145,7 @@ impl Engine {
                         best_score = capture_futility_score as i16;
                     }
 
+                    stats::inc(Stat::CaptureFutilityPrune);
                     continue;
                 }
             }
@@ -1146,6 +1192,7 @@ impl Engine {
                     }
                 } else if next_best_score >= beta {
                     // multi cut
+                    stats::inc(Stat::MulticutCut);
                     return next_best_score;
                 } else if tt_data.score >= beta {
                     extension = -3 + self.stack[ss].tt_pv as i8;
@@ -1154,6 +1201,9 @@ impl Engine {
                 }
             }
 
+            if !is_root {
+                stats::inc(Stat::MovesSearched);
+            }
             self.prefetch(pos, next_move.inner);
             let new_pos = self.make_move(pos, next_move.inner, key, ss);
             let mut new_depth = (depth + extension - 1).max(0);
@@ -1172,7 +1222,16 @@ impl Engine {
                 // cutnode reduction
                 if cut_node {
                     reduction += (2 - self.stack[ss].tt_pv as i32) * self.settings.p_lmr_cutnode;
+
+                    // cut node without a tt move
+                    if tt_data.pv.is_null() {
+                        reduction += self.settings.p_lmr_cutnode_nott;
+                    }
                 }
+
+                // reduce less in wide (pv) windows
+                reduction -=
+                    (beta as i32 - alpha as i32) * self.settings.p_lmr_delta / self.root_delta;
 
                 // child cutoff-count reduction
                 if !is_root && self.stack[ss + 1].cutoff_count > 6 {
@@ -1562,6 +1621,7 @@ impl Engine {
                 0,
                 m.to_uci(&pos)
             );
+            self.timer.wait_ponder();
             println!("bestmove {}", m.to_uci(&pos));
             return SearchResult {
                 root: RootMove::new(&m),
@@ -1617,6 +1677,7 @@ impl Engine {
                 assert!(alpha < beta, "alpha beta invariance {} {}", alpha, beta);
                 let reduced_depth = (depth - fail_highs).max(1);
                 self.root_depth = reduced_depth;
+                self.root_delta = (beta as i32 - alpha as i32).max(1);
                 let score =
                     self.negamax(&pos, alpha, beta, reduced_depth, SS_SIZE_PRE, true, false);
                 self.sort_root_moves();
@@ -1715,6 +1776,8 @@ impl Engine {
         };
         println!("info time {}", self.timer.delta());
 
+        self.timer.wait_ponder();
+
         let best_move = result.root.pv_list.pv();
         if result.root.pv_list.len() >= 2 {
             let ponder = result.root.pv_list.get(1);
@@ -1737,3 +1800,17 @@ impl Engine {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "stats")]
+fn stat_remaining_quiets(pos: &Board, excluded: Move, tried: u64) -> u64 {
+    let mut total = 0u64;
+    pos.generate_moves(|ml| {
+        for m in ml {
+            if m != excluded && pos.is_quiet(m) {
+                total += 1;
+            }
+        }
+        false
+    });
+    total.saturating_sub(tried)
+}

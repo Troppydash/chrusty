@@ -7,7 +7,8 @@ use std::{
 use cozy_chess::Move;
 
 use crate::{
-    ext::ExtMove, param::{UNINIT_DEPTH, VALUE_CHECKMATE, VALUE_EVAL, VALUE_NONE, is_valid},
+    ext::ExtMove,
+    param::{UNINIT_DEPTH, VALUE_CHECKMATE, VALUE_EVAL, VALUE_NONE, is_valid},
 };
 
 const AGE_SIZE: usize = 5;
@@ -384,7 +385,7 @@ const fn lcg_next(state: u64) -> (u64, u64) {
 pub const fn get_50mr_key(half_move_clock: usize) -> u64 {
     const BASE: usize = 24;
     const STEP: usize = 8;
-    const KEYS: [u64; 101] = {
+    static KEYS: [u64; 101] = {
         let mut state = 1337;
 
         let mut keys = [0; 101];
@@ -421,7 +422,15 @@ mod tests {
 
         let mut entry = Entry::new();
         entry.set(
-            42, Move::NULL_MOVE, 0, MIN_QDEPTH, FLAG_BETA, 100, 50, false, 0,
+            42,
+            Move::NULL_MOVE,
+            0,
+            MIN_QDEPTH,
+            FLAG_BETA,
+            100,
+            50,
+            false,
+            0,
         );
         let same_depth = entry.get(42, 0, MIN_QDEPTH, 0, 1);
         assert!(same_depth.hit && same_depth.can_use);
@@ -443,15 +452,11 @@ mod tests {
         let (_, child_writer) = table.get(3);
         assert_eq!(parent_writer, child_writer);
 
-        unsafe { &mut *child_writer }.set(
-            3, Move::NULL_MOVE, 1, 1, FLAG_BETA, 50, 20, false, 0,
-        );
+        unsafe { &mut *child_writer }.set(3, Move::NULL_MOVE, 1, 1, FLAG_BETA, 50, 20, false, 0);
         // The parent retains its snapshot, then writes back to the original
         // slot after the child has finished, without another table lookup.
         assert!(!parent.get(2, 0, 1, -100, 100).hit);
-        unsafe { &mut *parent_writer }.set(
-            2, Move::NULL_MOVE, 0, 2, FLAG_EXACT, 75, 30, true, 0,
-        );
+        unsafe { &mut *parent_writer }.set(2, Move::NULL_MOVE, 0, 2, FLAG_EXACT, 75, 30, true, 0);
 
         let (entry, _) = table.get(2);
         let result = entry.get(2, 0, 2, -100, 100);

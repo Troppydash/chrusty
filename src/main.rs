@@ -14,6 +14,7 @@ mod rl;
 mod see;
 mod sort;
 mod spsa;
+mod stats;
 mod stack;
 mod tb;
 mod timer;

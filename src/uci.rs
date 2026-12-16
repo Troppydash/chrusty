@@ -6,7 +6,7 @@ use crate::spsa::Parameters;
 use crate::tb::TableBase;
 use crate::timer::Timer;
 use crate::tt::{Table, TablePtr};
-use crate::{Engine, sort, spsa};
+use crate::{Engine, sort, spsa, stats};
 use std::process::exit;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
@@ -235,7 +235,11 @@ pub fn start(args: Vec<String>) {
                 while i < parts.len() {
                     match parts[i] {
                         "depth" => {
-                            search_limits.max_depths = parts[i + 1].parse::<i8>().unwrap();
+                            search_limits.max_depths = parts[i + 1]
+                                .parse::<i32>()
+                                .unwrap()
+                                .clamp(1, MAX_DEPTH as i32)
+                                as i8;
                             i += 2;
                         }
                         "nodes" => {
@@ -304,6 +308,12 @@ pub fn start(args: Vec<String>) {
                 async_engine.stop();
                 async_engine.start_timer(&search_limits);
                 async_engine.search(startpos.clone(), moves.clone());
+            }
+            "stats" => {
+                stats::dump();
+            }
+            "statsreset" => {
+                stats::reset();
             }
             "ponderhit" => {
                 async_engine.ponderhit();
