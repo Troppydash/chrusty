@@ -191,12 +191,12 @@ define! {
     p_check_bonus: i32 = 5039, 2500, 7500, 300,
 
     // Correction history weights and learning
-    p_corr_pawn_weight: i32 = 29, 8, 64, 2,
-    p_corr_nonpawn_weight: i32 = 26, 6, 48, 2,
-    p_corr_major_weight: i32 = 22, 6, 48, 2,
-    p_corr_minor_weight: i32 = 23, 6, 48, 2,
-    p_corr_cont1_weight: i32 = 27, 6, 48, 2,
-    p_corr_cont3_weight: i32 = 13, 3, 24, 1,
+    p_corr_pawn_weight: i32 = 41, 8, 64, 2,
+    p_corr_nonpawn_weight: i32 = 36, 6, 48, 2,
+    p_corr_major_weight: i32 = 31, 6, 48, 2,
+    p_corr_minor_weight: i32 = 32, 6, 48, 2,
+    p_corr_cont1_weight: i32 = 38, 6, 48, 2,
+    p_corr_cont3_weight: i32 = 18, 3, 24, 1,
     p_corr_update_div: i32 = 8, 4, 16, 1,
     p_corr_bonus_max: i32 = 254, 128, 512, 16,
 
